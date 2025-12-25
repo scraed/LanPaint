@@ -149,7 +149,7 @@ class KSamplerX0Inpaint:
             if "denoise_mask_function" in model_options:
                 denoise_mask = model_options["denoise_mask_function"](sigma, denoise_mask, extra_options={"model": self.inner_model, "sigmas": self.sigmas})
 
-            denoise_mask = (denoise_mask > 0.5).float()
+            #denoise_mask = (denoise_mask > 0.5).float()
 
             latent_mask = 1 - denoise_mask
             current_times = (VE_Sigma, abt, Flow_t)
