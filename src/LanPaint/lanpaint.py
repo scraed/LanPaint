@@ -1,5 +1,4 @@
 import torch
-from .utils import *
 from functools import partial
 
 class LanPaint():
