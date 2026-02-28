@@ -2,7 +2,7 @@ import torch
 from functools import partial
 
 class LanPaint():
-    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, IS_FLUX = False, IS_FLOW = False):
+    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, MaskPower=2.0, IS_FLUX = False, IS_FLOW = False):
         self.n_steps = NSteps
         self.chara_lamb = Lambda
         self.IS_FLUX = IS_FLUX
@@ -11,6 +11,7 @@ class LanPaint():
         self.inner_model = Model
         self.friction = Friction
         self.chara_beta = Beta
+        self.mask_power = MaskPower
         self.img_dim_size = None
 
     def add_none_dims(self, array):
@@ -31,6 +32,7 @@ class LanPaint():
             n_steps = self.n_steps
         return self.LanPaint(x, sigma, latent_mask, current_times, n_steps, model_options, seed, self.IS_FLUX, self.IS_FLOW)
     def LanPaint(self, x, sigma, latent_mask, current_times, n_steps, model_options, seed, IS_FLUX, IS_FLOW):
+        input_x = x
         VE_Sigma, abt, Flow_t = current_times
 
         
@@ -41,7 +43,11 @@ class LanPaint():
         def scale_latent_inpaint(x, sigma, noise, latent_image):
             return self.inner_model.inner_model.model_sampling.noise_scaling(sigma.reshape([sigma.shape[0]] + [1] * (len(noise.shape) - 1)), noise, latent_image)
 
-        #x = x * (1 - latent_mask) +  scale_latent_inpaint(x=x, sigma=sigma, noise=self.noise, latent_image=self.latent_image)* latent_mask
+
+        Beta = self.compute_beta(latent_mask, abt)
+        guide = (1 + self.chara_lamb) * Beta
+        latent_x_mask = (guide >=1).float()
+        x = x * (1 - latent_x_mask) +  scale_latent_inpaint(x=x, sigma=sigma, noise=self.noise, latent_image=self.latent_image)* latent_x_mask
         
 
 
@@ -65,8 +71,9 @@ class LanPaint():
             x = x_t * ( 1+self.add_none_dims(VE_Sigma)**2 )**0.5 # switch to variance perserving x_t values
         ############ LanPaint Iterations End ###############
         # out is x_0
+        input_x.copy_(x)
         out, _ = self.inner_model(x, sigma, model_options=model_options, seed=seed)
-        #out = out * (1-latent_mask) + self.latent_image * latent_mask
+        out = out * (1-latent_x_mask) + self.latent_image * latent_x_mask
         return out
 
     def score_model(self, x_t, y, mask, abt, sigma, tflow, model_options, seed, inference = False):
@@ -85,10 +92,8 @@ class LanPaint():
         #score_x = -(x_t - x_0)
         #score_y =  - (1 + lamb) * ( x_t - y )  + lamb * (x_t - x_0_BIG)  
         #return score_x * (1 - mask) + score_y * mask
-        if inference:
-            guide = torch.min( (1 + lamb) * Beta, torch.tensor(1.0, device=Beta.device, dtype=Beta.dtype))
-        else:
-            guide = (1 + lamb) * Beta
+
+        guide = (1 + lamb) * Beta
 
         #score = - (1 + lamb) * ( Beta* (x_t - y ) + (1-Beta) * (x_t - x_0) )  + lamb * (x_t - x_0)  
         score = - guide * (x_t - y) + (-1 + guide) * (x_t - x_0)
@@ -102,7 +107,8 @@ class LanPaint():
         Expects `mask` and `abt` broadcastable to the same shape.
         """
         #Sigma = self.chara_lamb / (mask**2 + 1e-4) - self.chara_lamb
-        Sigma = (1+2*self.chara_lamb) * (1-mask**2) / (mask**2 + 1e-4)
+        mask_powered = torch.pow(mask, self.mask_power)
+        Sigma = (1 + 2 * self.chara_lamb) * (1 - mask_powered) / (mask_powered + 1e-4)
         Beta = (1 - abt) / (1 - abt + abt * Sigma)
         return Beta
 
