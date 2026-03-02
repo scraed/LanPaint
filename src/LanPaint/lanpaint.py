@@ -4,7 +4,7 @@ from .earlystop import LanPaintEarlyStopper
 from .types import LangevinState
 
 class LanPaint():
-    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, IS_FLUX = False, IS_FLOW = False, EarlyStopThreshold = 0.0, EarlyStopPatience = 1, EarlyStopHook = None):
+    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, MaskPower=2.0, IS_FLUX = False, IS_FLOW = False, EarlyStopThreshold = 0.0, EarlyStopPatience = 1, EarlyStopHook = None):
         self.n_steps = NSteps
         self.chara_lamb = Lambda
         self.IS_FLUX = IS_FLUX
@@ -80,7 +80,7 @@ class LanPaint():
             x_t_prev = x_t.detach() if (stopper is not None and stopper.has_custom_distance_fn) else None
             x_t_before = x_t if (stopper is not None and stopper.enabled) else None
 
-            x_t, args = self.langevin_dynamics(x_t, score_func , latent_mask, step_size , current_times, sigma_x = self.add_none_dims(self.sigma_x(abt)), sigma_y = self.add_none_dims(self.sigma_y(abt)), args = args)  
+            x_t, args = self.langevin_dynamics(x_t, score_func , latent_mask, step_size , current_times, args = args)  
 
             if stopper is not None:
                 ctx = {
@@ -112,7 +112,7 @@ class LanPaint():
         # out is x_0
 
         out, _ = self.inner_model(x, sigma, model_options=model_options, seed=seed)
-        out = out * (1-latent_mask) + self.latent_image * latent_mask
+        out = out * (1-latent_x_mask) + self.latent_image * latent_x_mask
 
         input_x.copy_(x)
         return out
@@ -173,7 +173,7 @@ class LanPaint():
         def Coef_C(x_t):
             x0 = self.x0_evalutation(x_t, score)
             C = (abt**0.5 * x0  - x_t )/ (1-abt) + A * x_t
-            return C
+            return C, x0
         def advance_time_overdamped(x_t, dt, A, C, D):
             """
             Overdamped (Gamma -> infinity) limit:
@@ -217,7 +217,7 @@ class LanPaint():
         # args is (v, C, x0); v can be None if we fell back to the overdamped update.
         return x_t, state
 
-    def prepare_step_size(self, current_times, step_size, sigma_x, sigma_y):
+    def prepare_step_size(self, current_times, step_size, mask):
         # -------------------------------------------------------------------------
         # Unpack current times parameters (sigma and abt)
         sigma, abt, flow_t = current_times
