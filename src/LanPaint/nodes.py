@@ -1068,8 +1068,11 @@ def gaussian_kernel_2d(kernel_size):
 
 def merge_video_with_mask(orig, inpainted, mask, blend_overlap):
     """Blend the inpainted frames into the original with a MaskBlend-style
-    boundary: dilate the mask (max_pool), smooth it (Gaussian), then
-    ``orig * (1 - m) + inpainted * m``."""
+    boundary. The original is copied only where the mask strength is below
+    1e-3 (the known region); everywhere else the inpainted replaces it.
+    The copy decision is made on the raw mask (hard 0/1 at the 1e-3 level),
+    then the boundary is dilated (max_pool) and smoothed (Gaussian) so the
+    seam stays seamless."""
     m = mask.float()
     if m.ndim == 4:  # [F, 1, H, W] from SetLatentNoiseMask
         m = m[:, 0]
@@ -1088,6 +1091,9 @@ def merge_video_with_mask(orig, inpainted, mask, blend_overlap):
         m = torch.nn.functional.interpolate(
             m.unsqueeze(1), size=orig.shape[1:3], mode="nearest-exact"
         )[:, 0]
+    # Copy the original only where the mask strength is (nearly) zero;
+    # any mask >= 1e-3 takes the inpainted pixels.
+    m = (m >= 1e-3).float()
     m = m.unsqueeze(1)
     m = torch.nn.functional.max_pool2d(
         m, kernel_size=blend_overlap, stride=1, padding=blend_overlap // 2
