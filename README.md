@@ -1,6 +1,6 @@
 <div align="center">
 
-# LanPaint: Universal Inpainting Sampler with "Think Mode"
+# LanPaint: Universal Inpainting Sampler with "Think Mode" — LanPaint+ / SoftPaint
 [![TMLR PDF](https://img.shields.io/badge/TMLR-PDF-8A2BE2?logo=openreview&logoColor=white)](https://openreview.net/pdf?id=JPC8JyOUSW)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.00359-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2610.00359)
 [![Python Benchmark](https://img.shields.io/badge/🐍-Python_Benchmark-3776AB?logo=python)](https://github.com/scraed/LanPaintBench)
@@ -12,7 +12,9 @@
 </div>
 
 
-Universally applicable inpainting ability for every model. LanPaint sampler lets the model "think" through multiple iterations before denoising, enabling you to invest more computation time for superior inpainting quality.  
+Universally applicable inpainting ability for every model. LanPaint sampler lets the model "think" through multiple iterations before denoising, enabling you to invest more computation time for superior inpainting quality. LanPaint is upgraded to **LanPaint+** (also called **SoftPaint** in our latest paper), adding soft-mask editing for image and video models.  
+
+**Keywords:** LanPaint, LanPaint+, SoftPaint, inpainting, outpainting, soft mask editing, ComfyUI, diffusion models, video inpainting.  
 
 ## What LanPaint Enables
 
@@ -23,6 +25,7 @@ Universally applicable inpainting ability for every model. LanPaint sampler lets
 - Character-consistent local generation
 - Video inpainting and local video editing
 - Video + audio masked generation
+- Soft-mask editing with adjustable strength (opacity ∝ redo)
 
 ## Research & Benchmark
 
