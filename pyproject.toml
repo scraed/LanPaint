@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "LanPaint"
 version = "2.1.0"
-description = "Achieve seamless inpainting results without needing a specialized inpainting model."
+description = "LanPaint / LanPaint+ (SoftPaint): training-free inpainting and soft-mask image/video editing with diffusion models, for ComfyUI."
+keywords = ["LanPaint", "LanPaint+", "SoftPaint", "inpainting", "outpainting", "soft mask", "image editing", "video editing", "ComfyUI", "diffusion models"]
 authors = [
   {name = "LanPaint", email = "czhengac@connect.ust.hk"}
 ]
