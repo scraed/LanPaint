@@ -319,7 +319,7 @@ class KSamplerX0Inpaint:
             if "denoise_mask_function" in model_options:
                 denoise_mask = model_options["denoise_mask_function"](sigma, denoise_mask, extra_options={"model": self.inner_model, "sigmas": self.sigmas})
 
-            denoise_mask = (denoise_mask > 0.5).float()
+            #denoise_mask = (denoise_mask > 0.5).float()
 
             latent_mask = 1 - denoise_mask
             current_times = (VE_Sigma, abt, Flow_t)
@@ -395,6 +395,7 @@ class KSAMPLER(comfy.samplers.KSAMPLER):
                                        model_wrap.model_patcher.LanPaint_Lambda,
                                        model_wrap.model_patcher.LanPaint_Beta,
                                        model_wrap.model_patcher.LanPaint_StepSize, 
+                                       getattr(model_wrap.model_patcher, "LanPaint_MaskPower", 2.0),
                                        IS_FLUX = IS_FLUX, 
                                        IS_FLOW = IS_FLOW,
                                        EarlyStopThreshold = getattr(model_wrap.model_patcher, "LanPaint_InnerThreshold", 0.0),
@@ -530,10 +531,11 @@ class LanPaint_KSampler():
         LanPaint_PromptMode = _sanitize_param(LanPaint_PromptMode, "Image First", allowed=("Image First", "Prompt First"))
         Inpainting_mode = _sanitize_param(Inpainting_mode, "🖼️ Image Inpainting", allowed=("🖼️ Image Inpainting", "🎬 Video Inpainting"))
 
-        model.LanPaint_StepSize = 0.2
+        model.LanPaint_StepSize = 0.15
         model.LanPaint_Lambda = 5.0
         model.LanPaint_Beta = 1.
         model.LanPaint_NumSteps = LanPaint_NumSteps
+        model.LanPaint_MaskPower = 2.0
         model.LanPaint_MinStepFrac = 1.0
         model.LanPaint_Friction = 15.
         model.LanPaint_EarlyStop = 1
@@ -571,7 +573,7 @@ class LanPaint_KSamplerAdvanced:
                     "return_with_leftover_noise": (["disable", "enable"], ),
                 "LanPaint_NumSteps": ("INT", {"default": 5, "min": 0, "max": 100, "tooltip": "The number of steps for the Langevin dynamics, representing the turns of thinking per step."}),
                 "LanPaint_Lambda": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 50.0, "step": 0.1, "round": 0.1, "tooltip": "The bidirectional guidance scale. Higher values align with known regions more closely, but may result in instability."}),
-                "LanPaint_StepSize": ("FLOAT", {"default": 0.2, "min": 0.0001, "max": 1., "step": 0.01, "round": 0.001, "tooltip": "The step size for the Langevin dynamics. Higher values result in faster convergence but may be unstable."}),
+                "LanPaint_StepSize": ("FLOAT", {"default": 0.15, "min": 0.0001, "max": 1., "step": 0.01, "round": 0.001, "tooltip": "The step size for the Langevin dynamics. Higher values result in faster convergence but may be unstable."}),
                 "LanPaint_PromptMode": (["Image First", "Prompt First"], {"tooltip": "Image First: emphasis image quality, Prompt First: emphasis prompt following"}),
                 "LanPaint_Info": ("STRING", {"default": "LanPaint KSampler Adv.", "tooltip": "For more info, visit https://github.com/scraed/LanPaint. If you find it useful, please give a star ⭐️!"}),
                 "Inpainting_mode": (["🖼️ Image Inpainting", "🎬 Video Inpainting"], {"default": "🖼️ Image Inpainting", "tooltip": "Choose Image mode for photos or Video mode for video frames with temporal consistency"}),
@@ -594,7 +596,7 @@ class LanPaint_KSamplerAdvanced:
 
     CATEGORY = "sampling"
 
-    def sample(self, model, add_noise, noise_seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, start_at_step, end_at_step, return_with_leftover_noise, LanPaint_NumSteps=5, LanPaint_Lambda=5.0, LanPaint_StepSize=0.2, LanPaint_PromptMode="Image First", LanPaint_Info="", Inpainting_mode="🖼️ Image Inpainting", **kwargs):
+    def sample(self, model, add_noise, noise_seed, steps, cfg, sampler_name, scheduler, positive, negative, latent_image, start_at_step, end_at_step, return_with_leftover_noise, LanPaint_NumSteps=5, LanPaint_Lambda=5.0, LanPaint_StepSize=0.15, LanPaint_PromptMode="Image First", LanPaint_Info="", Inpainting_mode="🖼️ Image Inpainting", **kwargs):
         force_full_denoise = True
         if return_with_leftover_noise == "enable":
             force_full_denoise = False
@@ -603,12 +605,13 @@ class LanPaint_KSamplerAdvanced:
             disable_noise = True
         LanPaint_NumSteps = _sanitize_param(LanPaint_NumSteps, 5)
         LanPaint_Lambda = _sanitize_param(LanPaint_Lambda, 5.0)
-        LanPaint_StepSize = _sanitize_param(LanPaint_StepSize, 0.2)
+        LanPaint_StepSize = _sanitize_param(LanPaint_StepSize, 0.15)
         LanPaint_PromptMode = _sanitize_param(LanPaint_PromptMode, "Image First", allowed=("Image First", "Prompt First"))
         Inpainting_mode = _sanitize_param(Inpainting_mode, "🖼️ Image Inpainting", allowed=("🖼️ Image Inpainting", "🎬 Video Inpainting"))
         model.LanPaint_StepSize = LanPaint_StepSize
         model.LanPaint_Lambda = LanPaint_Lambda
         model.LanPaint_Beta = 1.0
+        model.LanPaint_MaskPower = 2.0
         model.LanPaint_NumSteps = LanPaint_NumSteps
         model.LanPaint_MinStepFrac = 1.0
         model.LanPaint_Friction = 15.0
@@ -724,10 +727,11 @@ class LanPaint_SamplerCustom:
     def sample(self, model, sampler, sigmas, add_noise, noise_seed, cfg, positive, negative, latent_image, LanPaint_NumSteps, LanPaint_PromptMode, LanPaint_Info=""):
         LanPaint_NumSteps = _sanitize_param(LanPaint_NumSteps, 5)
         LanPaint_PromptMode = _sanitize_param(LanPaint_PromptMode, "Image First", allowed=("Image First", "Prompt First"))
-        model.LanPaint_StepSize = 0.2
+        model.LanPaint_StepSize = 0.15
         model.LanPaint_Lambda = 5.0
         model.LanPaint_Beta = 1.
         model.LanPaint_NumSteps = LanPaint_NumSteps
+        model.LanPaint_MaskPower = 2.0
         model.LanPaint_MinStepFrac = 1.0
         model.LanPaint_Friction = 15.
         model.LanPaint_EarlyStop = 1
@@ -778,7 +782,7 @@ class LanPaint_SamplerCustomAdvanced:
                     "latent_image": ("LATENT", ),
                      "LanPaint_NumSteps": ("INT", {"default": 5, "min": 0, "max": 100, "tooltip": "Number of steps for Langevin dynamics, representing turns of thinking per step."}),
                      "LanPaint_Lambda": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 50.0, "step": 0.1, "tooltip": "Bidirectional guidance scale. Higher values align with known regions but may cause instability."}),
-                     "LanPaint_StepSize": ("FLOAT", {"default": 0.2, "min": 0.0001, "max": 1.0, "step": 0.01, "tooltip": "Step size for Langevin dynamics. Higher values speed convergence but may be unstable."}),
+                     "LanPaint_StepSize": ("FLOAT", {"default": 0.15, "min": 0.0001, "max": 1.0, "step": 0.01, "tooltip": "Step size for Langevin dynamics. Higher values speed convergence but may be unstable."}),
                      "LanPaint_PromptMode": (["Image First", "Prompt First"], {"tooltip": "Image First: prioritizes image quality; Prompt First: prioritizes prompt adherence."}),
                      "LanPaint_Info": ("STRING", {"default": "LanPaint Custom Sampler Adv.", "tooltip": "For more info, visit https://github.com/scraed/LanPaint. If you find it useful, please give a star ⭐️!"}),
                     },
@@ -805,12 +809,13 @@ class LanPaint_SamplerCustomAdvanced:
     def sample(self, noise, guider, sampler, sigmas, latent_image, LanPaint_NumSteps, LanPaint_Lambda, LanPaint_StepSize, LanPaint_PromptMode, LanPaint_Info="", **kwargs):
         LanPaint_NumSteps = _sanitize_param(LanPaint_NumSteps, 5)
         LanPaint_Lambda = _sanitize_param(LanPaint_Lambda, 5.0)
-        LanPaint_StepSize = _sanitize_param(LanPaint_StepSize, 0.2)
+        LanPaint_StepSize = _sanitize_param(LanPaint_StepSize, 0.15)
         LanPaint_PromptMode = _sanitize_param(LanPaint_PromptMode, "Image First", allowed=("Image First", "Prompt First"))
         model = guider.model_patcher
         model.LanPaint_StepSize = LanPaint_StepSize
         model.LanPaint_Lambda = LanPaint_Lambda
         model.LanPaint_Beta = 1.0
+        model.LanPaint_MaskPower = 2.0
         model.LanPaint_NumSteps = LanPaint_NumSteps
         model.LanPaint_Friction = 15.0
         model.LanPaint_EarlyStop = 1
@@ -1100,8 +1105,11 @@ def gaussian_kernel_2d(kernel_size):
 
 def merge_video_with_mask(orig, inpainted, mask, blend_overlap):
     """Blend the inpainted frames into the original with a MaskBlend-style
-    boundary: dilate the mask (max_pool), smooth it (Gaussian), then
-    ``orig * (1 - m) + inpainted * m``."""
+    boundary. The original is copied only where the mask strength is below
+    1e-3 (the known region); everywhere else the inpainted replaces it.
+    The copy decision is made on the raw mask (hard 0/1 at the 1e-3 level),
+    then the boundary is dilated (max_pool) and smoothed (Gaussian) so the
+    seam stays seamless."""
     m = mask.float()
     if m.ndim == 4:  # [F, 1, H, W] from SetLatentNoiseMask
         m = m[:, 0]
@@ -1120,6 +1128,9 @@ def merge_video_with_mask(orig, inpainted, mask, blend_overlap):
         m = torch.nn.functional.interpolate(
             m.unsqueeze(1), size=orig.shape[1:3], mode="nearest-exact"
         )[:, 0]
+    # Copy the original only where the mask strength is (nearly) zero;
+    # any mask >= 1e-3 takes the inpainted pixels.
+    m = (m >= 1e-3).float()
     m = m.unsqueeze(1)
     m = torch.nn.functional.max_pool2d(
         m, kernel_size=blend_overlap, stride=1, padding=blend_overlap // 2

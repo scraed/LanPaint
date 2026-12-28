@@ -5,7 +5,7 @@ from .earlystop import LanPaintEarlyStopper
 from .types import LangevinState
 
 class LanPaint():
-    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, IS_FLUX = False, IS_FLOW = False, EarlyStopThreshold = 0.0, EarlyStopPatience = 1, EarlyStopHook = None, MinStepFrac = 0.0):
+    def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, MaskPower=2.0, IS_FLUX = False, IS_FLOW = False, EarlyStopThreshold = 0.0, EarlyStopPatience = 1, EarlyStopHook = None, MinStepFrac = 0.0):
         self.n_steps = NSteps
         self.chara_lamb = Lambda
         self.IS_FLUX = IS_FLUX
@@ -14,6 +14,7 @@ class LanPaint():
         self.inner_model = Model
         self.friction = Friction
         self.chara_beta = Beta
+        self.mask_power = MaskPower
         self.min_step_frac = MinStepFrac
         self.img_dim_size = None
         self.early_stop_threshold = EarlyStopThreshold
@@ -91,7 +92,12 @@ class LanPaint():
             ns = getattr(self.inner_model.inner_model.model_sampling, "noise_scale", 1.0)
             return s * (ns * noise) + (1.0 - s) * latent_image
 
-        x = x * (1 - latent_mask) +  scale_latent_inpaint(x=x, sigma=replace_sigma, noise=self.noise, latent_image=self.latent_image)* latent_mask
+
+        Beta = self.compute_beta(latent_mask, abt)
+        guide = (1 + self.chara_lamb) * Beta
+        latent_x_mask = (guide >=1).float()
+        x = x * (1 - latent_x_mask) +  scale_latent_inpaint(x=x, sigma=replace_sigma, noise=self.noise, latent_image=self.latent_image)* latent_x_mask
+
 
         if IS_FLUX or IS_FLOW:
             x_t = x * ( self.add_none_dims(abt)**0.5 + (1-self.add_none_dims(abt))**0.5 )
@@ -117,7 +123,7 @@ class LanPaint():
             x_t_prev = x_t.detach() if (stopper is not None and stopper.has_custom_distance_fn) else None
             x_t_before = x_t if (stopper is not None and stopper.enabled) else None
 
-            x_t, args = self.langevin_dynamics(x_t, score_func , latent_mask, step_size , current_times, sigma_x = self.add_none_dims(self.sigma_x(abt)), sigma_y = self.add_none_dims(self.sigma_y(abt)), args = args)  
+            x_t, args = self.langevin_dynamics(x_t, score_func , latent_mask, step_size , current_times, args = args)  
 
             if stopper is not None:
                 ctx = {
@@ -151,12 +157,13 @@ class LanPaint():
         out, _ = self.unpack_model_output(
             self.inner_model(x, sigma, model_options=model_options, seed=seed)
         )
-        out = out * (1-latent_mask) + self.latent_image * latent_mask
+        out = out * (1-latent_x_mask) + self.latent_image * latent_x_mask
 
         input_x.copy_(x)
         return out
 
-    def score_model(self, x_t, y, mask, abt, sigma, tflow, model_options, seed):
+    def score_model(self, x_t, y, mask, abt, sigma, tflow, model_options, seed, inference = False):
+        
         lamb = self.chara_lamb
         if self.IS_FLUX or self.IS_FLOW:
             # compute t for flow model, with a small epsilon compensating for numerical error.
@@ -177,45 +184,44 @@ class LanPaint():
             # audio denoised: x0_true = x + c*(x0_flat - x), c = 1 on video rows
             # (video is untouched).
             x_0 = x + self.audio_correction * (x_0 - x)
-            x_0_BIG = x + self.audio_correction * (x_0_BIG - x)
 
-        score_x = -(x_t - x_0)
-        score_y =  - (1 + lamb) * ( x_t - y )  + lamb * (x_t - x_0_BIG)
-        return score_x * (1 - mask) + score_y * mask
-    def sigma_x(self, abt):
-        # the time scale for the x_t update
-        return abt**0
-    def sigma_y(self, abt):
-        beta = self.chara_beta * abt ** 0
-        return beta
+        Beta = self.compute_beta(mask, abt)
+        guide = (1 + lamb) * Beta
+        score = - guide * (x_t - y) + (-1 + guide) * (x_t - x_0)
+        return score
+    def x0_evalutation(self, x_t, score):
+        x0 = x_t + score(x_t)
+        return x0
+    def compute_beta(self, mask, abt):
+        """
+        Compute Beta used by both the score and step-size logic.
+        Expects `mask` and `abt` broadcastable to the same shape.
+        """
+        #Sigma = self.chara_lamb / (mask**2 + 1e-4) - self.chara_lamb
+        mask_powered = torch.pow(mask, self.mask_power)
+        Sigma = (1 + 2 * self.chara_lamb) * (1 - mask_powered) / (mask_powered + 1e-4)
+        Beta = (1 - abt) / (1 - abt + abt * Sigma)
+        return Beta
 
-    def langevin_dynamics(self, x_t, score, mask, step_size, current_times, sigma_x=1, sigma_y=0, args=None):
-        if args is not None and not isinstance(args, LangevinState):
-            if isinstance(args, tuple):
-                if len(args) == 2:
-                    # Backwards compat: older state was (v, C) without x0.
-                    args = LangevinState(args[0], args[1], None)
-                elif len(args) >= 3:
-                    args = LangevinState(args[0], args[1], args[2])
+    def langevin_dynamics(self, x_t, score, mask, step_size, current_times, args=None):
         # prepare the step size and time parameters
         with torch.autocast(device_type=x_t.device.type, dtype=torch.float32):
-            step_sizes = self.prepare_step_size(current_times, step_size, sigma_x, sigma_y)
-            sigma, abt, dtx, dty, Gamma_x, Gamma_y, A_x, A_y, D_x, D_y = step_sizes
+            step_sizes = self.prepare_step_size(current_times, step_size, mask)
+            sigma, abt, dt, Gamma, A, D = step_sizes
         # print('mask',mask.device)
-        if torch.mean(dtx) <= 0.:
+        if torch.mean(dt) <= 0.:
             return x_t, args
         # -------------------------------------------------------------------------
         # Compute the Langevin dynamics update in variance perserving notation
         # -------------------------------------------------------------------------
-        #x0 = self.x0_evalutation(x_t, score, sigma, args)
         #C = abt**0.5 * x0 / (1-abt)
-        A = A_x * (1-mask) + A_y * mask
-        D = D_x * (1-mask) + D_y * mask
-        dt = dtx * (1-mask) + dty * mask
-        # Gamma = Gamma_x * (1-mask) + Gamma_y * mask  # only used by the disabled second-order scheme
+        A = A * mask.new_ones(mask.shape)
+        D = D * mask.new_ones(mask.shape)
+        dt = dt * mask.new_ones(mask.shape)
+        Gamma = Gamma * mask.new_ones(mask.shape)
 
         def Coef_C(x_t):
-            x0 = x_t + score(x_t)
+            x0 = self.x0_evalutation(x_t, score)
             C = (abt**0.5 * x0  - x_t )/ (1-abt) + A * x_t
             return C, x0
         # Second-order damped-oscillator update (position + velocity via
@@ -285,44 +291,38 @@ class LanPaint():
             # args is (v, C, x0); v is None in the overdamped fallback.
             return x_t, LangevinState(None, C, x0)
 
-        # Only the first-order (overdamped) scheme is used; the second-order
-        # damped-oscillator scheme is kept commented out above.
         x_t, state = run_overdamped(x_t, args)
 
         # args is (v, C, x0); v is always None in the overdamped scheme.
         return x_t, state
 
-    def prepare_step_size(self, current_times, step_size, sigma_x, sigma_y):
+    def prepare_step_size(self, current_times, step_size, mask):
         # -------------------------------------------------------------------------
         # Unpack current times parameters (sigma and abt)
         sigma, abt, flow_t = current_times
         sigma = self.add_none_dims(sigma)
         abt = self.add_none_dims(abt)
-        # Compute time step (dtx, dty) for x and y branches.
-        dtx = 2 * step_size * sigma_x
-        dty = 2 * step_size * sigma_y
-
+        # Use a unified dt across branches.
+        # Keep the historical convention where the dynamics uses dt/2 in several places.
+        dt = 2 * step_size
+        
         # -------------------------------------------------------------------------
         # Define friction parameter Gamma_hat for each branch.
-        # Using dtx**0 provides a tensor of the proper device/dtype.
+        # Using sigma**0 provides a tensor of the proper device/dtype.
 
-        Gamma_hat_x = self.friction **2 * self.step_size * sigma_x / 0.1 * sigma**0
-        Gamma_hat_y = self.friction **2 * self.step_size * sigma_y / 0.1 * sigma**0
-        #print("Gamma_hat_x", torch.mean(Gamma_hat_x).item(), "Gamma_hat_y", torch.mean(Gamma_hat_y).item())
+        # Unify Gamma_hat across branches.
+        Gamma_hat = self.friction ** 2 * self.step_size / 0.1 * sigma**0
         # adjust dt to match denoise-addnoise steps sizes
-        Gamma_hat_x /= 2.
-        Gamma_hat_y /= 2.
-        A_t_x = (1) / ( 1 - abt ) * dtx / 2
-        A_t_y =  (1+self.chara_lamb) / ( 1 - abt ) * dty / 2
+        Gamma_hat /= 2.
+        # Compute Beta so A can be a single expression.
+        Beta = self.compute_beta(mask, abt)
+        A_t = (1 + self.chara_lamb * Beta) / (1 - abt) * (dt / 2)
 
 
-        A_x = A_t_x / (dtx/2)
-        A_y = A_t_y / (dty/2)
-        Gamma_x = Gamma_hat_x / (dtx/2)
-        Gamma_y = Gamma_hat_y / (dty/2)
+        A = A_t / (dt / 2)
+        Gamma = Gamma_hat / (dt / 2)
 
-        #D_x = (2 * (1 + sigma**2) )**0.5
-        #D_y = (2 * (1 + sigma**2) )**0.5
-        D_x = (2 * abt**0 )**0.5
-        D_y = (2 * abt**0 )**0.5
-        return sigma, abt, dtx/2, dty/2, Gamma_x, Gamma_y, A_x, A_y, D_x, D_y
+        #D = (2 * (1 + sigma**2) )**0.5
+        D = (2 * abt**0 )**0.5
+        return sigma, abt, dt / 2, Gamma, A, D
+
