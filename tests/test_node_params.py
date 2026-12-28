@@ -4,6 +4,10 @@ Beta/Friction/EarlyStop/InnerThreshold/InnerPatience/MinStepFrac were
 removed from the sampler node widgets; old prompts still pass them, so the
 nodes accept-and-ignore them via hidden inputs. Invalid widget values fall
 back to defaults instead of crashing the node.
+
+LanPaint_MaskPower is not a widget either: it is fixed at 2.0 inside the
+nodes, matching the master node interface so the shipped example workflows
+load with the right widget values.
 """
 
 RETIRED = [
@@ -50,6 +54,19 @@ def test_retired_params_kept_as_hidden_inputs() -> None:
     assert set(_hidden(nodes.LanPaint_KSamplerAdvanced)) >= set(RETIRED)
     assert set(_hidden(nodes.LanPaint_SamplerCustomAdvanced)) >= set(RETIRED)
     assert "LanPaint_MinStepFrac" in _hidden(nodes.LanPaint_KSampler)
+
+
+def test_mask_power_widget_retired() -> None:
+    nodes = _import_nodes()
+    for cls in (
+        nodes.LanPaint_KSampler,
+        nodes.LanPaint_KSamplerAdvanced,
+        nodes.LanPaint_SamplerCustom,
+        nodes.LanPaint_SamplerCustomAdvanced,
+    ):
+        assert "LanPaint_MaskPower" not in _required(cls), (
+            f"{cls.__name__} still exposes LanPaint_MaskPower"
+        )
 
 
 def test_kept_widgets_still_present() -> None:
