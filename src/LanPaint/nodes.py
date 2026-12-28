@@ -15,7 +15,7 @@ from comfy.model_base import ModelType
 # afterwards (the FLOW_AV enum + ModelSamplingAV audio carriage, commit
 # bdcb886a). Both are rectified-flow schedules; treat them alike.
 FLOW_MODEL_TYPES = (ModelType.FLOW, getattr(ModelType, "FLOW_AV", None))
-from .lanpaint import LanPaint
+from .lanpaint import LanPaint, to_input_dtype, ve_sigma, working_float
 from comfy.model_base import WAN22
 import comfyui_version
 
@@ -288,6 +288,7 @@ class KSamplerX0Inpaint:
 
 
         else:
+            sigma = ve_sigma(sigma)
             VE_Sigma = sigma
             abt = 1/( 1+VE_Sigma**2 )
             Flow_t = (1-abt)**0.5 / ( (1-abt)**0.5 + abt**0.5  )
@@ -319,9 +320,8 @@ class KSamplerX0Inpaint:
             if "denoise_mask_function" in model_options:
                 denoise_mask = model_options["denoise_mask_function"](sigma, denoise_mask, extra_options={"model": self.inner_model, "sigmas": self.sigmas})
 
-            #denoise_mask = (denoise_mask > 0.5).float()
-
-            latent_mask = 1 - denoise_mask
+            # Subtract in at least fp32 so small fp16 feather weights survive.
+            latent_mask = 1 - working_float(denoise_mask)
             current_times = (VE_Sigma, abt, Flow_t)
 
             current_step = torch.argmin( torch.abs( self.sigmas - torch.mean(sigma) ) )
@@ -360,6 +360,14 @@ class KSAMPLER(comfy.samplers.KSAMPLER):
     def sample(self, model_wrap, sigmas, extra_args, callback, noise, latent_image=None, denoise_mask=None, disable_pbar=False):
         #noise here is a randn noise from comfy.sample.prepare_noise
         #latent_image is the latent image as input of the KSampler node. For inpainting, it is the masked latent image. Otherwise it is zero tensor.
+        IS_FLUX = model_wrap.inner_model.model_type == ModelType.FLUX
+        IS_FLOW = model_wrap.inner_model.model_type in FLOW_MODEL_TYPES
+        input_dtype = noise.dtype
+        if not (IS_FLUX or IS_FLOW):
+            # A scalar fp32 sigma alone cannot prevent fp16 noise * sigma overflow.
+            sigmas = ve_sigma(sigmas)
+            noise = working_float(noise)
+            latent_image = working_float(latent_image)
         extra_args["denoise_mask"] = denoise_mask
         model_k = KSamplerX0Inpaint(model_wrap, sigmas)
         model_k.latent_image = latent_image
@@ -369,8 +377,6 @@ class KSAMPLER(comfy.samplers.KSAMPLER):
         else:
             model_k.noise = noise
 
-        IS_FLUX = model_wrap.inner_model.model_type == ModelType.FLUX
-        IS_FLOW = model_wrap.inner_model.model_type in FLOW_MODEL_TYPES
         # unify the notations into variance exploding diffusion model
         if IS_FLUX:
             model_wrap.cfg_BIG = 1.0
@@ -418,7 +424,7 @@ class KSAMPLER(comfy.samplers.KSAMPLER):
         samples = self.sampler_function(model_k, noise, sigmas, extra_args=extra_args, callback=k_callback, disable=disable_pbar, **self.extra_options)
         #print("LanPaint KSampler end sampler_function")
         samples = model_wrap.inner_model.model_sampling.inverse_noise_scaling(sigmas[-1], samples)
-        return samples
+        return samples if IS_FLUX or IS_FLOW else to_input_dtype(samples, input_dtype)
 
 _override_active = False
 

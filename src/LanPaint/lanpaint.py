@@ -4,6 +4,28 @@ from functools import partial
 from .earlystop import LanPaintEarlyStopper
 from .types import LangevinState
 
+
+def working_float(value):
+    if isinstance(value, torch.Tensor) and value.dtype in (torch.float16, torch.bfloat16):
+        return value.float()
+    return value
+
+
+def ve_sigma(sigma):
+    if not torch.isfinite(sigma).all():
+        raise ValueError("VE sigma must be finite")
+    return working_float(sigma)
+
+
+def to_input_dtype(value, dtype):
+    # A direct half-precision caller cannot store the full noisy VE state.
+    # Saturate only at that boundary, never before the model or the next step.
+    if dtype == torch.float16 and value.dtype != dtype:
+        limit = torch.finfo(dtype).max
+        value = value.clamp(-limit, limit)
+    return value.to(dtype)
+
+
 class LanPaint():
     def __init__(self, Model, NSteps, Friction, Lambda, Beta, StepSize, MaskPower=2.0, IS_FLUX = False, IS_FLOW = False, EarlyStopThreshold = 0.0, EarlyStopPatience = 1, EarlyStopHook = None, MinStepFrac = 0.0):
         self.n_steps = NSteps
@@ -44,18 +66,24 @@ class LanPaint():
         return output, output
     def __call__(self, x, latent_image, noise, sigma, latent_mask, current_times, model_options, seed, n_steps=None, current_times_audio=None, audio_indicator=None, audio_correction=None):
         self.img_dim_size = len(x.shape)
+        if not (self.IS_FLUX or self.IS_FLOW):
+            sigma = ve_sigma(sigma)
+            noise = working_float(noise)
+            latent_image = working_float(latent_image)
+            current_times = tuple(working_float(t) for t in current_times)
         self.latent_image = latent_image
         self.noise = noise
         self.audio_indicator = audio_indicator
         self.current_times_audio = current_times_audio
         self.audio_correction = audio_correction
-        if torch.mean(torch.abs(self.noise)) < 1e-8:
+        if torch.mean(torch.abs(self.noise)) < 1e-8 and torch.any(sigma != 0):
             self.noise = torch.randn_like(self.noise)
         if n_steps is None:
             n_steps = self.n_steps
         return self.LanPaint(x, sigma, latent_mask, current_times, n_steps, model_options, seed, self.IS_FLUX, self.IS_FLOW)
     def LanPaint(self, x, sigma, latent_mask, current_times, n_steps, model_options, seed, IS_FLUX, IS_FLOW):
         input_x = x
+        x = working_float(x)
         VE_Sigma, abt, Flow_t = current_times
 
         # MiniMax H3 AV packs: the audio rows of the flat pack run on their own
@@ -74,6 +102,34 @@ class LanPaint():
             replace_sigma = sigma * (1 - ai) + Flow_a * ai
             current_times = (VE_Sigma, abt, Flow_t)
 
+        sampling = self.inner_model.inner_model.model_sampling
+        s = self.add_none_dims(replace_sigma)
+        per_row_flow = IS_FLUX or IS_FLOW or self.current_times_audio is not None
+        if s.numel() == 1 or not per_row_flow:
+            # A batch of VE sigmas still uses the model's native noise law.
+            known = sampling.noise_scaling(s, self.noise, self.latent_image)
+        else:
+            # Per-row flow sigma (including packed MiniMax audio).
+            ns = getattr(sampling, "noise_scale", 1.0)
+            known = s * (ns * self.noise) + (1.0 - s) * self.latent_image
+
+        Beta = self.compute_beta(latent_mask, self.add_none_dims(abt))
+        guide = (1 + self.chara_lamb) * Beta
+        latent_x_mask = guide >= 1
+        x = torch.where(latent_x_mask, known, x)
+
+        if n_steps > 0 and torch.any(abt < 1):
+            x = self._iterate(x, latent_mask, current_times, n_steps, model_options, seed)
+
+        out, _ = self.unpack_model_output(
+            self.inner_model(x, sigma, model_options=model_options, seed=seed)
+        )
+        out = torch.where(latent_x_mask, self.latent_image, out)
+        input_x.copy_(to_input_dtype(x, input_x.dtype))
+        return out if IS_FLUX or IS_FLOW else to_input_dtype(out, input_x.dtype)
+
+    def _iterate(self, x, latent_mask, current_times, n_steps, model_options, seed):
+        VE_Sigma, abt, Flow_t = current_times
         # Above MinStepFrac the step size scales with the remaining noise
         # fraction (1 - abt); below it the step size is pinned at
         # StepSize*MinStepFrac and the inner-step count ramps down instead
@@ -81,25 +137,7 @@ class LanPaint():
         # size keeps shrinking to zero as before).
         step_size = self.step_size * (1 - abt).clamp(min=self.min_step_frac)
         step_size = self.add_none_dims(step_size)
-        # self.inner_model.inner_model.scale_latent_inpaint returns variance exploding x_t values
-        # This is the replace step
-        def scale_latent_inpaint(x, sigma, noise, latent_image):
-            s = self.add_none_dims(sigma)
-            if s.numel() == 1:
-                return self.inner_model.inner_model.model_sampling.noise_scaling(s, noise, latent_image)
-            # per-row (audio) sigma: model_sampling.noise_scaling requires a
-            # scalar sigma, so emulate its flow form elementwise
-            ns = getattr(self.inner_model.inner_model.model_sampling, "noise_scale", 1.0)
-            return s * (ns * noise) + (1.0 - s) * latent_image
-
-
-        Beta = self.compute_beta(latent_mask, abt)
-        guide = (1 + self.chara_lamb) * Beta
-        latent_x_mask = (guide >=1).float()
-        x = x * (1 - latent_x_mask) +  scale_latent_inpaint(x=x, sigma=replace_sigma, noise=self.noise, latent_image=self.latent_image)* latent_x_mask
-
-
-        if IS_FLUX or IS_FLOW:
+        if self.IS_FLUX or self.IS_FLOW:
             x_t = x * ( self.add_none_dims(abt)**0.5 + (1-self.add_none_dims(abt))**0.5 )
         else:
             x_t = x / ( 1+self.add_none_dims(VE_Sigma)**2 )**0.5 # switch to variance perserving x_t values
@@ -147,23 +185,14 @@ class LanPaint():
                 ):
                     break
 
-        if IS_FLUX or IS_FLOW:
+        if self.IS_FLUX or self.IS_FLOW:
             x = x_t / ( self.add_none_dims(abt)**0.5 + (1-self.add_none_dims(abt))**0.5 )
         else:
             x = x_t * ( 1+self.add_none_dims(VE_Sigma)**2 )**0.5 # switch to variance perserving x_t values
         ############ LanPaint Iterations End ###############
-        # out is x_0
-
-        out, _ = self.unpack_model_output(
-            self.inner_model(x, sigma, model_options=model_options, seed=seed)
-        )
-        out = out * (1-latent_x_mask) + self.latent_image * latent_x_mask
-
-        input_x.copy_(x)
-        return out
+        return x
 
     def score_model(self, x_t, y, mask, abt, sigma, tflow, model_options, seed, inference = False):
-        
         lamb = self.chara_lamb
         if self.IS_FLUX or self.IS_FLOW:
             # compute t for flow model, with a small epsilon compensating for numerical error.
@@ -197,11 +226,16 @@ class LanPaint():
         Compute Beta used by both the score and step-size logic.
         Expects `mask` and `abt` broadcastable to the same shape.
         """
-        #Sigma = self.chara_lamb / (mask**2 + 1e-4) - self.chara_lamb
+        mask = working_float(mask)
+        abt = working_float(abt)
         mask_powered = torch.pow(mask, self.mask_power)
         Sigma = (1 + 2 * self.chara_lamb) * (1 - mask_powered) / (mask_powered + 1e-4)
-        Beta = (1 - abt) / (1 - abt + abt * Sigma)
-        return Beta
+        # Keep SoftPaint's epsilon only for interior weights. At zero noise
+        # the known endpoint would otherwise be 0/0, and at high noise the
+        # epsilon would incorrectly turn hard holes into known pixels.
+        denominator = 1 - abt + abt * Sigma
+        Beta = (1 - abt) / torch.where(denominator == 0, 1.0, denominator)
+        return torch.where((mask == 0) | (mask == 1), mask, Beta)
 
     def langevin_dynamics(self, x_t, score, mask, step_size, current_times, args=None):
         # prepare the step size and time parameters
@@ -304,8 +338,12 @@ class LanPaint():
         abt = self.add_none_dims(abt)
         # Use a unified dt across branches.
         # Keep the historical convention where the dynamics uses dt/2 in several places.
-        dt = 2 * step_size
-        
+        # Zero-noise rows can share a batch with active rows. Supply finite
+        # coefficients to the integrator, but advance those rows by zero.
+        active = abt < 1
+        dt = torch.where(active, 2 * step_size, 2.0)
+        abt = torch.where(active, abt, 0.0)
+
         # -------------------------------------------------------------------------
         # Define friction parameter Gamma_hat for each branch.
         # Using sigma**0 provides a tensor of the proper device/dtype.
@@ -324,5 +362,5 @@ class LanPaint():
 
         #D = (2 * (1 + sigma**2) )**0.5
         D = (2 * abt**0 )**0.5
-        return sigma, abt, dt / 2, Gamma, A, D
+        return sigma, abt, torch.where(active, dt / 2, 0.0), Gamma, A, D
 
